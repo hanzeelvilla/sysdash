@@ -1,10 +1,14 @@
 use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::widgets::{Paragraph, Block};
+use ratatui::widgets::{Paragraph, Block, BorderType};
 use ratatui::{DefaultTerminal, Frame};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Span, Line};
 
 const TICK_RATE: Duration = Duration::from_millis(500);
+const MUTED: Color = Color::DarkGray;   
+const ACCENT: Color = Color::LightGreen;
 
 struct App {
     running: bool,
@@ -73,11 +77,52 @@ impl App {
             Constraint::Percentage(50),
         ]).areas(top);
 
-        frame.render_widget(Block::bordered().title(" Ratatui Monitor "), header);
-        frame.render_widget(Block::bordered().title(" CPU "), cpu);
-        frame.render_widget(Block::bordered().title(" Memory "), memory);
-        frame.render_widget(Block::bordered().title(" History "), history);
-        frame.render_widget(Block::bordered().title(" Processes "), processes);
-        frame.render_widget(Paragraph::new("q quit"), footer);
+        self.render_header(frame, header);
+        frame.render_widget(panel("CPU"), cpu);
+        frame.render_widget(panel("Memory"), memory);
+        frame.render_widget(panel("History"), history);
+        frame.render_widget(panel("Processes"), processes);
+        self.render_footer(frame, footer);
     }
+
+    fn render_header(&mut self, frame: &mut Frame, area: Rect) {
+        let sep = Span::styled(" | ", MUTED);
+
+        let line = Line::from(vec![
+            " Ratatui Monitor".bold().fg(ACCENT),
+            sep,
+            Span::raw("live monitor system"),
+        ]);
+
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(MUTED);
+
+        frame.render_widget(Paragraph::new(line).block(block), area);
+    }
+
+    fn render_footer(&mut self, frame: &mut Frame, area: Rect) {
+        let key = |k: &'static str , desc: &'static str| {
+            [
+                Span::styled(format!(" {k} "), Style::new().fg(Color::Black).bg(ACCENT)),
+                Span::styled(format!("{desc}\t"), MUTED),
+            ]
+        };
+
+        let spans: Vec<Span> = [
+            key("q", "quit")
+        ]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        frame.render_widget(Line::from(spans), area);
+    }
+}
+
+fn panel(title: &str) -> Block<'static>{
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(MUTED)
+        .title(Line::from(format!(" {title} ")).fg(ACCENT).bold())
 }
