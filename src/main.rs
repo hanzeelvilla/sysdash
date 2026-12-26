@@ -1,17 +1,31 @@
 use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::widgets::{Paragraph, Block, BorderType, Gauge, LineGauge, Sparkline};
+use ratatui::widgets::{Paragraph, Block, BorderType, Gauge, LineGauge, Sparkline, Axis, Chart, Dataset, GraphType, Table, TableState, Row};
 use ratatui::{DefaultTerminal, Frame};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Span, Line};
-use::sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System, Disks};
+use::sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System, Disks, ProcessesToUpdate};
 use::std::collections::VecDeque;
+use ratatui::symbols::{Marker};
 
 const TICK_RATE: Duration = Duration::from_millis(500);
 const MUTED: Color = Color::DarkGray;   
 const ACCENT: Color = Color::LightGreen;
 const HISTORY_LEN: usize = 120;
+const RAM_COLOR: Color = Color::Magenta;
+
+enum SortBy {
+    Cpu,
+    Memory
+}
+
+struct ProcessRow {
+    pid: u32,
+    name: String,
+    cpu: f32,
+    memory_mb: u64,
+}
 
 struct App {
     running: bool,
@@ -20,6 +34,10 @@ struct App {
     host_name: String,
     os_name: String,
     cpu_history: VecDeque<f64>,
+    ram_history: VecDeque<f64>,
+    sort_by: SortBy,
+    processes: Vec<ProcessRow>,
+    table_state: TableState,
 }
 
 fn main() -> std::io::Result<()> {
@@ -39,6 +57,10 @@ impl App {
             host_name: System::host_name().unwrap_or_else(|_| "unknown".into()),
             os_name: System::long_os_version().unwrap_or_else(|_| "unknown OS".into()),
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
+            ram_history: VecDeque::with_capacity(HISTORY_LEN),
+            processes: Vec::new(),
+            table_state: TableState::default().with_selected(0),
+            sort_by: SortBy::Cpu,
         };
 
         app.on_tick();
@@ -76,6 +98,16 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.running = false,
+            KeyCode::Char('j') => self.table_state.select_next(),
+            KeyCode::Char('k') => self.table_state.select_previous(),
+            KeyCode::Char('c') => {
+                self.sort_by  = SortBy::Cpu;
+                self.sort_processes();
+            }
+            KeyCode::Char('m') => {
+                self.sort_by  = SortBy::Memory;
+                self.sort_processes();
+            }
             _ => {}
         }
     }
@@ -84,9 +116,39 @@ impl App {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.disks.refresh(true);
+        self.system.refresh_processes(ProcessesToUpdate::All, true);
+
         push_history(&mut self.cpu_history, self.system.global_cpu_usage() as f64);
+        let ram = percent(self.system.used_memory(), self.system.total_memory());
+        push_history(&mut self.ram_history, ram);
+
+        self.collect_processes();
     }
 
+    fn collect_processes(&mut self) {
+        let cores = self.system.cpus().len().max(1) as f32;
+        self.processes = self
+            .system
+            .processes()
+            .values()
+            .map(|p| ProcessRow {
+                pid: p.pid().as_u32(),
+                name: p.name().to_string_lossy().into_owned(),
+                cpu: p.cpu_usage() / cores,
+                memory_mb: p.memory() / 1024 / 1024
+            })
+            .collect();
+
+        self.sort_processes();
+    }
+
+    fn sort_processes(&mut self) {
+        match self.sort_by {
+            SortBy::Cpu => self.processes.sort_by(|a, b| b.cpu.total_cmp(&a.cpu)),
+            SortBy::Memory => self.processes.sort_by(|a, b| b.memory_mb.cmp(&a.memory_mb)),
+        }
+    }
+    
     fn render(&mut self, frame: &mut Frame) {
         let core_rows = self.system.cpus().len().div_ceil(2) as u16;
         let top_height = (core_rows + 3).max(5) + 2;
@@ -107,8 +169,8 @@ impl App {
         self.render_header(frame, header);
         self.render_cpu(frame, cpu);
         self.render_memory(frame, memory);
-        frame.render_widget(panel("History"), history);
-        frame.render_widget(panel("Processes"), processes);
+        self.render_history(frame, history);
+        self.render_processes(frame, processes);
         self.render_footer(frame, footer);
     }
 
@@ -236,6 +298,81 @@ impl App {
 
 
     }
+
+    fn render_history(&self, frame: &mut Frame, area: Rect) {
+        let cpu_points = to_points(&self.cpu_history);
+        let ram_points = to_points(&self.ram_history);
+
+        let datasets = vec![
+            Dataset::default()
+            .name("cpu")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(ACCENT)
+            .data(&cpu_points),
+            Dataset::default()
+            .name("ram")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(RAM_COLOR)
+            .data(&ram_points),
+        ];
+
+        let x_axis = Axis::default()
+            .bounds([0.0, (HISTORY_LEN - 1) as f64])
+            .labels(["60s ago", "30s", "now"])
+            .style(MUTED);
+
+        let y_axis = Axis::default()
+            .bounds([0.0, 100.0])
+            .labels(["0%", "50%", "100%"])
+            .style(MUTED);
+
+        let legend = Line::from(vec!["cpu".fg(ACCENT), "ram".fg(RAM_COLOR)]).right_aligned();
+
+        let block = panel("History 60s").title_top(legend);
+
+        let chart = Chart::new(datasets)
+            .block(block)
+            .x_axis(x_axis)
+            .y_axis(y_axis)
+            .legend_position(None);
+
+        frame.render_widget(chart, area);
+    }
+
+    fn render_processes(&mut self, frame: &mut Frame, area: Rect) {
+        let sort_name = match self.sort_by {
+            SortBy::Cpu => "CPU",
+            SortBy::Memory => "Memory"
+        };
+
+        let rows = self.processes.iter().map(|p| {
+            Row::new([
+                p.pid.to_string(),
+                p.name.clone(),
+                format!("{:.1}%", p.cpu),
+                format!("{} MB", p.memory_mb),
+            ])
+        });
+
+        let header = Row::new(["PID", "Name", "CPU %", "Memory"]).style(Style::new().fg(ACCENT).bold());
+
+        let widths = [
+            Constraint::Length(8),
+            Constraint::Fill(1),
+            Constraint::Length(7),
+            Constraint::Length(10),
+        ];
+
+        let table = Table::new(rows, widths)
+            .header(header)
+            .block(panel(&format!("Processes sorted by {}", sort_name)))
+            .row_highlight_style(Style::new().fg(Color::White).bold().bg(Color::Blue))
+            .highlight_symbol("▶");
+
+        frame.render_stateful_widget(table, area, &mut self.table_state);
+    }
 }
 
 fn panel(title: &str) -> Block<'static>{
@@ -278,9 +415,20 @@ fn use_gauge(name: &str, used: u64, total: u64) -> Gauge<'static> {
 }
 
 fn push_history(history: &mut VecDeque<f64>, value: f64) {
+
     history.push_back(value);
 
     if history.len() > HISTORY_LEN {
         history.pop_front();
     }
+}
+
+fn to_points(history: &VecDeque<f64>) -> Vec<(f64, f64)> {
+    let offset = HISTORY_LEN - history.len();
+
+    history
+        .iter()
+        .enumerate()
+        .map(|(i, value)| ((offset + i) as f64, *value))
+        .collect()
 }
